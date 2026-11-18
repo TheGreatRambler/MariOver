@@ -8,7 +8,8 @@ For more reading materials on this project check out:
 * [Mario Maker 2 Ninjis](https://tgrcode.com/posts/mario_maker_2_ninjis)
 
 # Setting up
-0. Run `pip install -r requirements.txt`
+Install [just](https://github.com/casey/just), then:
+0. Run `just install`
 1. Obtain `PRODINFO` and `prod.keys`.
     1. Run `Lockpick_RCM` and download `prod.keys`, which is in `/switch` on your SD card, onto your PC
     2. `PRODINFO` can be obtained using `Memloader`, contained within `Tegra RCM GUI`, combined with `NxNandManager`
@@ -21,9 +22,14 @@ For more reading materials on this project check out:
     2. Browse EMMC and navigate to `SYSTEM/save/8000000000000010`, copying it to your clipboard. Navigate back to the `sd` card and paste it there
     3. Download that file from your switch and place it in `ConsoleData`
     4. Repeat with `SYSTEM/save/8000000000000110`
-3. Run `python generate_console_data.py`
+3. Run `just generate`
 4. Add the 2 letter country code of the host switch to `webserver_args.json` if it is not `US`
-4. When you update your switch and `NintendoClients` has updated, run `pip install git+https://github.com/kinnay/NintendoClients@master#egg=nintendoclients --upgrade --break-system-packages` and run `python generate_console_data.py` again
+4. When you update your switch and `NintendoClients` has updated, run `just update-nintendoclients` and run `just generate` again
 
 # Running
-`uvicorn mariover:app --port 1234` with any port can be used to start the server. Documentation can be found at `http://localhost:1234/docs/`.
+`just start` starts the server on port 9876, or pass another port with `just start 1234`. Documentation can be found at `http://localhost:1234/docs/`.
+
+The server can also be built and run in Docker with `just docker-test`.
+
+# Deploying
+`just rsync` syncs the console data to the webserver configured at the top of the `justfile`.
