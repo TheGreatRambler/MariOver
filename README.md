@@ -26,6 +26,8 @@ Install [just](https://github.com/casey/just), then:
 4. Add the 2 letter country code of the host switch to `webserver_args.json` if it is not `US`
 4. When you update your switch and `NintendoClients` has updated, run `just update-nintendoclients` and run `just generate` again
 
+Set `backend_max_connections` in `webserver_args.json` (default `1`) to allow that multiple concurrent backend connections to upstream servers, but do note that the safety of this is unclear. Likewise, you can set `backend_max_idle_seconds` (default `1800`) do define how many seconds each upstream connection should be kept open idlding before being closed.
+
 # Running
 `just start` starts the server on port 9876, or pass another port with `just start 1234`. Documentation can be found at `http://localhost:1234/docs/`.
 
