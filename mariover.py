@@ -1,5 +1,6 @@
 import pathlib
 import asyncio
+import contextlib
 import time
 from threading import Thread
 import os
@@ -20,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from gen3_switchgame import Gen3Switchgame
 from nintendo import switch
 from nintendo.switch import dauth, aauth, baas, dragons
-from nintendo.nex import backend, authentication, settings, datastore_smm2 as datastore
+from nintendo.nex import backend, common, authentication, settings, datastore_smm2 as datastore
 from anynet import http
 from enum import IntEnum
 
@@ -102,6 +103,24 @@ if args["penne_id"] is None:
 	exit(1)
 else:
 	PENNE_ID = args["penne_id"]
+
+# we don't actually know how long SMM2 keeps the connection open, which is a bit
+# unfortunate. some tests indicate that the connections might be kept open for
+# a long time.
+BACKEND_MAX_IDLE_SECONDS = int(args.get("backend_max_idle_seconds", 1800))
+if BACKEND_MAX_IDLE_SECONDS < 1:
+	print("backend_max_idle_seconds must be at least 1")
+	print("Error")
+	exit(1)
+
+# a real switch used by a real user would, most likely, only ever have one
+# request going at the same time. for a production API, this might be too
+# little - but let's keep the default to one.
+BACKEND_MAX_CONNECTIONS = int(args.get("backend_max_connections", 1))
+if BACKEND_MAX_CONNECTIONS < 1:
+	print("backend_max_connections must be at least 1")
+	print("Error")
+	exit(1)
 
 # Used for scraping
 debug_enabled = False
@@ -620,7 +639,7 @@ async def download_thumbnail(store, url, filename, data_type, save = True):
 			return False
 		else:
 			if save:
-				with open(filename, "wb") as f: 
+				with open(filename, "wb") as f:
 					f.write(body)
 				return True
 			else:
@@ -632,7 +651,7 @@ async def download_thumbnail(store, url, filename, data_type, save = True):
 			return False
 		else:
 			if save:
-				with open(filename, "wb") as f: 
+				with open(filename, "wb") as f:
 					f.write(body)
 				return True
 			else:
@@ -838,7 +857,7 @@ async def obtain_user_info(maker_id, store, noCaching = False, save = True):
 
 		ret = {}
 		add_user_info_json(response.user, ret)
-		
+
 		if save:
 			with open(loc, mode="wb+") as f:
 				f.write(zlib.compress(orjson.dumps(ret)))
@@ -1721,7 +1740,7 @@ async def obtain_ninji_ghosts(ninji_data_id, time, num, include_replay_files, sh
 	for ghost in ghosts:
 		ninji_ghosts_json["ghosts"][i] = {}
 		ninji_ghosts_json["ghosts"][i]["time"] = ghost.time
-		
+
 		replay_file = {}
 		replay_file["url"] = ghost.replay_file.url
 		replay_file["size"] = ghost.replay_file.size
@@ -1834,7 +1853,7 @@ async def check_tokens():
 				print("AAuth errors:")
 				print(response["errors"])
 				os._exit(0)
-				
+
 			device_token_baas_generated_time = milliseconds_since_epoch()
 
 			id_token = None
@@ -1866,7 +1885,7 @@ async def check_tokens():
 		async with getting_credentials:
 			cert = info.get_tls_cert()
 			pkey = info.get_tls_key()
-			
+
 			print("Generate id token")
 			baas_client = baas.BAASClient()
 			baas_client.set_certificate(cert, pkey)
@@ -1891,6 +1910,109 @@ async def check_tokens():
 			s.configure(SMM2_ACCESS_KEY, SMM2_NEX_VERSION, SMM2_CLIENT_VERSION)
 			print("Loaded settings")
 
+class BackendSlot:
+	"""
+	a single backend connection, kept open for as long as possible. we don't
+	know if frequent calls to .login() are a cause of concern, but this should
+	hopefully address that. only one request uses a slot at a time.
+	"""
+	def __init__(self):
+		self._task = None
+		self._stop = None
+		self._ready = None
+		self._client = None
+		self._error = None
+		self._auth_info = None
+		self._last_used = 0
+
+	async def _run(self, settings_, user_id_, auth_info_):
+		try:
+			async with backend.connect(settings_, HOST, PORT) as be:
+				async with be.login(str(user_id_), auth_info=auth_info_) as client:
+					self._client = client
+					self._ready.set()
+					await self._stop.wait()
+		except Exception as e:
+			self._error = e
+		finally:
+			self._client = None
+			self._ready.set()
+
+	def _usable(self):
+		return (
+			self._client is not None
+			and not self._task.done()
+			and not getattr(self._client, "_closed", False)
+			and self._auth_info is auth_info
+			and (time.monotonic() - self._last_used) < BACKEND_MAX_IDLE_SECONDS
+		)
+
+	async def _open(self):
+		self._error = None
+		self._auth_info = auth_info
+		self._stop = asyncio.Event()
+		self._ready = asyncio.Event()
+		self._task = asyncio.create_task(self._run(s, user_id, auth_info))
+		await self._ready.wait()
+		if self._client is None:
+			raise self._error or RuntimeError("Backend connection failed")
+
+	async def close(self):
+		if self._task is not None:
+			self._stop.set()
+			await self._task
+			self._task = None
+			self._client = None
+
+	async def get_client(self):
+		if self._task is None or not self._usable():
+			await self.close()
+			await self._open()
+		return self._client
+
+	def touch(self):
+		self._last_used = time.monotonic()
+
+class BackendConnection:
+	"""
+	pool of up to BACKEND_MAX_CONNECTIONS backend connections. requests wait for
+	a free connection once all of them are busy.
+	"""
+	def __init__(self, max_connections):
+		self._max_connections = max_connections
+		self._idle = asyncio.Queue()
+		for _ in range(max_connections):
+			self._idle.put_nowait(BackendSlot())
+
+	@contextlib.asynccontextmanager
+	async def session(self):
+		await check_tokens()
+		slot = await self._idle.get()
+		try:
+			yield await slot.get_client()
+		except common.RMCError:
+			# todo, figure out when that's actually failed?
+			raise
+		except BaseException:
+			# if something else borked, let's just close the connection and
+			# end
+			await slot.close()
+			raise
+		finally:
+			slot.touch()
+			self._idle.put_nowait(slot)
+
+	async def close(self):
+		# taking every slot waits for in-flight requests to finish
+		slots = [await self._idle.get() for _ in range(self._max_connections)]
+		try:
+			for slot in slots:
+				await slot.close()
+		finally:
+			for slot in slots:
+				self._idle.put_nowait(slot)
+
+backend_connection = BackendConnection(BACKEND_MAX_CONNECTIONS)
 
 async def main():
 	print("Running API setup")
@@ -1905,8 +2027,12 @@ class AsyncLoopThread(Thread):
 		asyncio.set_event_loop(self.loop)
 		self.loop.run_forever()
 
-app = FastAPI(openapi_url=None)
-lock = asyncio.Semaphore(5)
+@contextlib.asynccontextmanager
+async def lifespan(app_: FastAPI):
+	yield
+	await backend_connection.close()
+
+app = FastAPI(openapi_url=None, lifespan=lifespan)
 
 app.add_middleware(
 	CORSMiddleware,
@@ -1941,18 +2067,15 @@ async def read_level_info(course_id: str, noCaching: bool = False):
 
 		return ORJSONResponse(content=course_info_json)
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					print("Want course info for " + course_id)
-					course_info_json = await obtain_course_info(course_id, store, noCaching)
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			print("Want course info for " + course_id)
+			course_info_json = await obtain_course_info(course_id, store, noCaching)
 
-					if invalid_level(course_info_json):
-						return ORJSONResponse(status_code=400, content=course_info_json)
+			if invalid_level(course_info_json):
+				return ORJSONResponse(status_code=400, content=course_info_json)
 
-					return ORJSONResponse(content=course_info_json)
+			return ORJSONResponse(content=course_info_json)
 
 @app.get("/user_info/{maker_id}")
 async def read_user_info(maker_id: str, noCaching: bool = False):
@@ -1965,18 +2088,15 @@ async def read_user_info(maker_id: str, noCaching: bool = False):
 
 		return ORJSONResponse(content=user_info_json)
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					print("Want user info for " + maker_id)
-					user_info_json = await obtain_user_info(maker_id, store, noCaching)
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			print("Want user info for " + maker_id)
+			user_info_json = await obtain_user_info(maker_id, store, noCaching)
 
-					if invalid_level(user_info_json):
-						return ORJSONResponse(status_code=400, content=user_info_json)
+			if invalid_level(user_info_json):
+				return ORJSONResponse(status_code=400, content=user_info_json)
 
-					return ORJSONResponse(content=user_info_json)
+			return ORJSONResponse(content=user_info_json)
 
 @app.get("/user_info_multiple/{pids}")
 async def user_info_multiple(pids: str):
@@ -1987,35 +2107,32 @@ async def user_info_multiple(pids: str):
 	if len(corrected_pids) > 100:
 		return ORJSONResponse(status_code=400, content={"error": "Number of pids requested must be between 1 and 100"})
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want user infos for " + pids)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want user infos for " + pids)
 
-				# Get user info for all pids				
-				param = datastore.GetUsersParam()
-				param.pids = corrected_pids
-				param.option = datastore.UserOption.ALL
-				response = await store.get_users(param)
+		# Get user info for all pids
+		param = datastore.GetUsersParam()
+		param.pids = corrected_pids
+		param.option = datastore.UserOption.ALL
+		response = await store.get_users(param)
 
-				# Filter out invalid users
-				# Can be determined by checking for a pid of 0
-				valid_users = []
-				for user in response.users:
-					if user.pid != 0:
-						valid_users.append(user)
+		# Filter out invalid users
+		# Can be determined by checking for a pid of 0
+		valid_users = []
+		for user in response.users:
+			if user.pid != 0:
+				valid_users.append(user)
 
-				# Put user info into a JSON object
-				user_info_json = {"users": []}
-				i = 0
-				for user in valid_users:
-					user_info_json["users"].append({})
-					add_user_info_json(user, user_info_json["users"][i])
-					i += 1
+		# Put user info into a JSON object
+		user_info_json = {"users": []}
+		i = 0
+		for user in valid_users:
+			user_info_json["users"].append({})
+			add_user_info_json(user, user_info_json["users"][i])
+			i += 1
 
-				return ORJSONResponse(content=user_info_json)
+		return ORJSONResponse(content=user_info_json)
 
 @app.get("/level_info_multiple/{course_ids}")
 async def read_level_infos(course_ids: str):
@@ -2031,18 +2148,15 @@ async def read_level_infos(course_ids: str):
 	if len(corrected_course_ids) > 100:
 		return ORJSONResponse(status_code=400, content={"error": "Number of courses requested must be between 1 and 100"})
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want course infos for " + course_ids)
-				course_info_json = await obtain_course_infos(corrected_course_ids, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want course infos for " + course_ids)
+		course_info_json = await obtain_course_infos(corrected_course_ids, store)
 
-				if invalid_level(course_info_json):
-					return ORJSONResponse(status_code=400, content=course_info_json)
+		if invalid_level(course_info_json):
+			return ORJSONResponse(status_code=400, content=course_info_json)
 
-				return ORJSONResponse(content=course_info_json)
+		return ORJSONResponse(content=course_info_json)
 
 @app.get("/level_info_multiple_dataid/{data_ids}")
 async def read_level_infos_dataid(data_ids: str):
@@ -2053,18 +2167,15 @@ async def read_level_infos_dataid(data_ids: str):
 	if len(corrected_data_ids) > 100:
 		return ORJSONResponse(status_code=400, content={"error": "Number of courses requested must be between 1 and 100"})
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want course infos for " + data_ids)
-				course_info_json = await get_courses_data_id(corrected_data_ids, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want course infos for " + data_ids)
+		course_info_json = await get_courses_data_id(corrected_data_ids, store)
 
-				if invalid_level(course_info_json):
-					return ORJSONResponse(status_code=400, content=course_info_json)
+		if invalid_level(course_info_json):
+			return ORJSONResponse(status_code=400, content=course_info_json)
 
-				return ORJSONResponse(content=course_info_json)
+		return ORJSONResponse(content=course_info_json)
 
 @app.get("/level_comments/{course_id}")
 async def read_level_comments(course_id: str, noCaching: bool = False):
@@ -2085,18 +2196,15 @@ async def read_level_comments(course_id: str, noCaching: bool = False):
 			return ORJSONResponse(status_code=400, content=comments)
 		return ORJSONResponse(content=comments)
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					course_info_json = await obtain_course_info(course_id, store)
-					if invalid_level(course_info_json):
-						return ORJSONResponse(status_code=400, content=course_info_json)
-					comments = await add_comment_info_json(store, course_id, course_info_json, noCaching)
-					if invalid_level(comments):
-						return ORJSONResponse(status_code=400, content=comments)
-					return ORJSONResponse(content=comments)
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			course_info_json = await obtain_course_info(course_id, store)
+			if invalid_level(course_info_json):
+				return ORJSONResponse(status_code=400, content=course_info_json)
+			comments = await add_comment_info_json(store, course_id, course_info_json, noCaching)
+			if invalid_level(comments):
+				return ORJSONResponse(status_code=400, content=comments)
+			return ORJSONResponse(content=comments)
 
 @app.get("/level_played/{course_id}")
 async def read_level_played(course_id: str, noCaching: bool = False):
@@ -2117,18 +2225,15 @@ async def read_level_played(course_id: str, noCaching: bool = False):
 			return ORJSONResponse(status_code=400, content=played)
 		return ORJSONResponse(content=played)
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					course_info_json = await obtain_course_info(course_id, store)
-					if invalid_level(course_info_json):
-						return ORJSONResponse(status_code=400, content=course_info_json)
-					played = await add_played_info_json(store, course_id, noCaching)
-					if invalid_level(played):
-						return ORJSONResponse(status_code=400, content=played)
-					return ORJSONResponse(content=played)
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			course_info_json = await obtain_course_info(course_id, store)
+			if invalid_level(course_info_json):
+				return ORJSONResponse(status_code=400, content=course_info_json)
+			played = await add_played_info_json(store, course_id, noCaching)
+			if invalid_level(played):
+				return ORJSONResponse(status_code=400, content=played)
+			return ORJSONResponse(content=played)
 
 @app.get("/level_deaths/{course_id}")
 async def read_level_deaths(course_id: str, noCaching: bool = False):
@@ -2149,18 +2254,15 @@ async def read_level_deaths(course_id: str, noCaching: bool = False):
 			return ORJSONResponse(status_code=400, content=deaths)
 		return ORJSONResponse(content=deaths)
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					course_info_json = await obtain_course_info(course_id, store)
-					if invalid_level(course_info_json):
-						return ORJSONResponse(status_code=400, content=course_info_json)
-					deaths = await add_death_positions_json(store, course_id, noCaching)
-					if invalid_level(deaths):
-						return ORJSONResponse(status_code=400, content=deaths)
-					return ORJSONResponse(content=deaths)
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			course_info_json = await obtain_course_info(course_id, store)
+			if invalid_level(course_info_json):
+				return ORJSONResponse(status_code=400, content=course_info_json)
+			deaths = await add_death_positions_json(store, course_id, noCaching)
+			if invalid_level(deaths):
+				return ORJSONResponse(status_code=400, content=deaths)
+			return ORJSONResponse(content=deaths)
 
 @app.get(
 	"/level_thumbnail/{course_id}",
@@ -2190,17 +2292,14 @@ async def read_level_thumbnail(course_id: str):
 	if in_cache(course_id) and await download_thumbnail(None, course_info_json["one_screen_thumbnail"]["url"], path, ServerDataTypes.level_thumbnail):
 		return FileResponse(path=path, media_type="image/jpg")
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					if course_info_json == None:
-						course_info_json = await obtain_course_info(course_id, store)
-					if invalid_level(course_info_json):
-						return ORJSONResponse(status_code=400, content=course_info_json)
-					await download_thumbnail(store, course_info_json["one_screen_thumbnail"]["url"], path, ServerDataTypes.level_thumbnail)
-					return FileResponse(path=path, media_type="image/jpg")
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			if course_info_json == None:
+				course_info_json = await obtain_course_info(course_id, store)
+			if invalid_level(course_info_json):
+				return ORJSONResponse(status_code=400, content=course_info_json)
+			await download_thumbnail(store, course_info_json["one_screen_thumbnail"]["url"], path, ServerDataTypes.level_thumbnail)
+			return FileResponse(path=path, media_type="image/jpg")
 
 @app.get(
 	"/level_entire_thumbnail/{course_id}",
@@ -2230,17 +2329,14 @@ async def read_entire_level_thumbnail(course_id: str):
 	if in_cache(course_id) and await download_thumbnail(None, course_info_json["entire_thumbnail"]["url"], path, ServerDataTypes.entire_level_thumbnail):
 		return FileResponse(path=path, media_type="image/jpg")
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					if course_info_json == None:
-						course_info_json = await obtain_course_info(course_id, store)
-					if invalid_level(course_info_json):
-						return ORJSONResponse(status_code=400, content=course_info_json)
-					await download_thumbnail(store, course_info_json["entire_thumbnail"]["url"], path, ServerDataTypes.entire_level_thumbnail)
-					return FileResponse(path=path, media_type="image/jpg")
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			if course_info_json == None:
+				course_info_json = await obtain_course_info(course_id, store)
+			if invalid_level(course_info_json):
+				return ORJSONResponse(status_code=400, content=course_info_json)
+			await download_thumbnail(store, course_info_json["entire_thumbnail"]["url"], path, ServerDataTypes.entire_level_thumbnail)
+			return FileResponse(path=path, media_type="image/jpg")
 
 @app.get(
 	"/level_data/{course_id}",
@@ -2273,25 +2369,22 @@ async def read_level_data(course_id: str):
 			if invalid_level(orjson.loads(zlib_decompressed)):
 				return Response(status_code=400, content=zlib_decompressed, media_type="application/json")
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				param = datastore.DataStorePrepareGetParam()
-				param.data_id = course_id_to_dataid(course_id)
-				try:
-					req_info = await store.prepare_get_object(param)
-				except:
-					os.makedirs(os.path.dirname(info_loc), exist_ok=True)
-					with open(info_loc, mode="wb+") as f:
-						f.write(zlib.compress(('{"error": "No course with that ID", "course_id": "%s"}' % course_id).encode("UTF8")))
-					return ORJSONResponse(status_code=400, content={"error": "No course with that ID", "course_id": course_id})
-				response = await http.get(req_info.url)
-				response.raise_if_error()
-				with open(loc, "wb") as f:
-					f.write(response.body)
-					return Response(content=response.body, media_type="application/octet-stream")
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		param = datastore.DataStorePrepareGetParam()
+		param.data_id = course_id_to_dataid(course_id)
+		try:
+			req_info = await store.prepare_get_object(param)
+		except:
+			os.makedirs(os.path.dirname(info_loc), exist_ok=True)
+			with open(info_loc, mode="wb+") as f:
+				f.write(zlib.compress(('{"error": "No course with that ID", "course_id": "%s"}' % course_id).encode("UTF8")))
+			return ORJSONResponse(status_code=400, content={"error": "No course with that ID", "course_id": course_id})
+		response = await http.get(req_info.url)
+		response.raise_if_error()
+		with open(loc, "wb") as f:
+			f.write(response.body)
+			return Response(content=response.body, media_type="application/octet-stream")
 
 @app.get(
 	"/level_data_dataid/{dataid}",
@@ -2314,34 +2407,28 @@ async def read_level_data_dataid(dataid: int):
 		else:
 			return FileResponse(path=loc, media_type="application/octet-stream")
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				param = datastore.DataStorePrepareGetParam()
-				param.data_id = dataid
-				try:
-					req_info = await store.prepare_get_object(param)
-				except:
-					with open(loc, "wb") as f:
-						return ORJSONResponse(status_code=400, content={"error": "Level data file cannot be downloaded", "data_id": dataid})
-				response = await http.get(req_info.url)
-				response.raise_if_error()
-				with open(loc, "wb") as f:
-					f.write(response.body)
-					return Response(content=response.body, media_type="application/octet-stream")
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		param = datastore.DataStorePrepareGetParam()
+		param.data_id = dataid
+		try:
+			req_info = await store.prepare_get_object(param)
+		except:
+			with open(loc, "wb") as f:
+				return ORJSONResponse(status_code=400, content={"error": "Level data file cannot be downloaded", "data_id": dataid})
+		response = await http.get(req_info.url)
+		response.raise_if_error()
+		with open(loc, "wb") as f:
+			f.write(response.body)
+			return Response(content=response.body, media_type="application/octet-stream")
 
 @app.get("/ninji_info")
 async def ninji_info():
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want ninji info")
-				course_info_json = await obtain_ninji_info(store)
-				return ORJSONResponse(content=course_info_json)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want ninji info")
+		course_info_json = await obtain_ninji_info(store)
+		return ORJSONResponse(content=course_info_json)
 
 @app.get("/ninji_ghosts/{index}")
 async def ninji_ghosts(index: int, time: int = 10000, num: int = 10, includeReplayFiles: bool = False):
@@ -2351,19 +2438,16 @@ async def ninji_ghosts(index: int, time: int = 10000, num: int = 10, includeRepl
 		return ORJSONResponse(status_code=400, content={"error": "Ninji index must be between 0 and 20"})
 	ninji_course_info = None
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
 
-				ninji_course_info = await obtain_ninji_info(store)
-				ninji_course_id = ninji_course_info["courses"][index]["data_id"]
+		ninji_course_info = await obtain_ninji_info(store)
+		ninji_course_id = ninji_course_info["courses"][index]["data_id"]
 
-				ninji_ghosts_info = await obtain_ninji_ghosts(ninji_course_id, time, num, includeReplayFiles, False, store)
-				if invalid_ninji_ghosts(ninji_ghosts_info):
-					return ORJSONResponse(status_code=400, content=ninji_ghosts_info)
-				return ORJSONResponse(content=ninji_ghosts_info)
+		ninji_ghosts_info = await obtain_ninji_ghosts(ninji_course_id, time, num, includeReplayFiles, False, store)
+		if invalid_ninji_ghosts(ninji_ghosts_info):
+			return ORJSONResponse(status_code=400, content=ninji_ghosts_info)
+		return ORJSONResponse(content=ninji_ghosts_info)
 
 @app.get("/ninji_replays/{replay_id}")
 async def ninji_replays(replay_id: str):
@@ -2382,21 +2466,18 @@ async def search_posted(maker_id: str):
 		if invalid_level(user_info_json):
 			return ORJSONResponse(status_code=400, content=user_info_json)
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want uploaded courses from %s" % maker_id)
-				if user_info_json == None:
-					user_info_json = await obtain_user_info(maker_id, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want uploaded courses from %s" % maker_id)
+		if user_info_json == None:
+			user_info_json = await obtain_user_info(maker_id, store)
 
-				courses_info_json = await get_courses_posted(100, user_info_json["pid"], store)
+		courses_info_json = await get_courses_posted(100, user_info_json["pid"], store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/get_liked/{maker_id}")
 async def search_liked(maker_id: str):
@@ -2408,21 +2489,18 @@ async def search_liked(maker_id: str):
 		if invalid_level(user_info_json):
 			return ORJSONResponse(status_code=400, content=user_info_json)
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want liked courses from %s" % maker_id)
-				if user_info_json == None:
-					user_info_json = await obtain_user_info(maker_id, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want liked courses from %s" % maker_id)
+		if user_info_json == None:
+			user_info_json = await obtain_user_info(maker_id, store)
 
-				courses_info_json = await get_courses_liked(100, user_info_json["pid"], store)
+		courses_info_json = await get_courses_liked(100, user_info_json["pid"], store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/get_played/{maker_id}")
 async def search_played(maker_id: str):
@@ -2434,21 +2512,18 @@ async def search_played(maker_id: str):
 		if invalid_level(user_info_json):
 			return ORJSONResponse(status_code=400, content=user_info_json)
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want played courses from %s" % maker_id)
-				if user_info_json == None:
-					user_info_json = await obtain_user_info(maker_id, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want played courses from %s" % maker_id)
+		if user_info_json == None:
+			user_info_json = await obtain_user_info(maker_id, store)
 
-				courses_info_json = await get_courses_played(100, user_info_json["pid"], store)
+		courses_info_json = await get_courses_played(100, user_info_json["pid"], store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/get_first_cleared/{maker_id}")
 async def search_first_cleared(maker_id: str):
@@ -2460,21 +2535,18 @@ async def search_first_cleared(maker_id: str):
 		if invalid_level(user_info_json):
 			return ORJSONResponse(status_code=400, content=user_info_json)
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want first cleared courses from %s" % maker_id)
-				if user_info_json == None:
-					user_info_json = await obtain_user_info(maker_id, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want first cleared courses from %s" % maker_id)
+		if user_info_json == None:
+			user_info_json = await obtain_user_info(maker_id, store)
 
-				courses_info_json = await get_courses_first_cleared(100, user_info_json["pid"], store)
+		courses_info_json = await get_courses_first_cleared(100, user_info_json["pid"], store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/get_world_record/{maker_id}")
 async def search_world_record(maker_id: str):
@@ -2486,32 +2558,26 @@ async def search_world_record(maker_id: str):
 		if invalid_level(user_info_json):
 			return ORJSONResponse(status_code=400, content=user_info_json)
 
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want world record courses from %s" % maker_id)
-				if user_info_json == None:
-					user_info_json = await obtain_user_info(maker_id, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want world record courses from %s" % maker_id)
+		if user_info_json == None:
+			user_info_json = await obtain_user_info(maker_id, store)
 
-				courses_info_json = await get_courses_world_record(100, user_info_json["pid"], store)
+		courses_info_json = await get_courses_world_record(100, user_info_json["pid"], store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/get_super_worlds")
 async def get_world_maps():
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want world maps")
-				world_maps_json = await get_world_maps_json(store)
-				return ORJSONResponse(content=world_maps_json)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want world maps")
+		world_maps_json = await get_world_maps_json(store)
+		return ORJSONResponse(content=world_maps_json)
 
 @app.get("/super_world/{map_id}")
 async def get_world_maps(map_id: str, noCaching: bool = False):
@@ -2528,18 +2594,15 @@ async def get_world_maps(map_id: str, noCaching: bool = False):
 			return ORJSONResponse(status_code=400, content=world_map)
 		return ORJSONResponse(content=world_map)
 	else:
-		await check_tokens()
-		async with lock:
-			async with backend.connect(s, HOST, PORT) as be:
-				async with be.login(str(user_id), auth_info=auth_info) as client:
-					store = datastore.DataStoreClientSMM2(client)
-					print("Want world map %s" % map_id)
-					world_map = await search_world_map(store, [map_id], noCaching)
+		async with backend_connection.session() as client:
+			store = datastore.DataStoreClientSMM2(client)
+			print("Want world map %s" % map_id)
+			world_map = await search_world_map(store, [map_id], noCaching)
 
-					if invalid_level(world_map):
-						return ORJSONResponse(status_code=400, content=world_map)
+			if invalid_level(world_map):
+				return ORJSONResponse(status_code=400, content=world_map)
 
-					return ORJSONResponse(content=world_map)
+			return ORJSONResponse(content=world_map)
 
 @app.get("/super_world_multiple/{map_ids}")
 async def get_world_maps(map_ids: str):
@@ -2549,19 +2612,16 @@ async def get_world_maps(map_ids: str):
 
 	if len(map_ids) > 50:
 		return ORJSONResponse(status_code=400, content={"error": "Number of super worlds requested must be between 1 and 50"})
-	
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want world maps %s" % map_ids)
-				world_maps = await search_world_map(store, corrected_map_ids)
 
-				if invalid_level(world_maps):
-					return ORJSONResponse(status_code=400, content=world_maps)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want world maps %s" % map_ids)
+		world_maps = await search_world_map(store, corrected_map_ids)
 
-				return ORJSONResponse(content=world_maps)
+		if invalid_level(world_maps):
+			return ORJSONResponse(status_code=400, content=world_maps)
+
+		return ORJSONResponse(content=world_maps)
 
 @app.get("/search_endless_mode")
 async def search_endless_mode(count: int = 10, difficulty: str = "n"):
@@ -2570,35 +2630,29 @@ async def search_endless_mode(count: int = 10, difficulty: str = "n"):
 		return ORJSONResponse(status_code=400, content={"error": "Difficulty %s is an invalid difficulty" % difficulty})
 	if count < 1 or count > 300:
 		return ORJSONResponse(status_code=400, content={"error": "Count %d is an invalid count, must be between 1 and 300" % count})
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want %d endless courses at difficulty %s" % (count, difficulty))
-				courses_info_json = await search_endless_courses(count, difficulty_num, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want %d endless courses at difficulty %s" % (count, difficulty))
+		courses_info_json = await search_endless_courses(count, difficulty_num, store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/search_new")
 async def search_new(count: int = 10):
 	if count < 1 or count > 20:
 		return ORJSONResponse(status_code=400, content={"error": "Count %d is an invalid count, must be between 1 and 20" % count})
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want %d latest courses" % count)
-				courses_info_json = await search_latest_courses(count, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want %d latest courses" % count)
+		courses_info_json = await search_latest_courses(count, store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/search_popular")
 async def search_popular(count: int = 10, difficulty: str = "n", rejectRegions: str = ""):
@@ -2608,64 +2662,55 @@ async def search_popular(count: int = 10, difficulty: str = "n", rejectRegions: 
 	if count < 1 or count > 100:
 		return ORJSONResponse(status_code=400, content={"error": "Count %d is an invalid count, must be between 1 and 100" % count})
 	reject_regions_list = region_string_to_list(rejectRegions)
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want %d courses by point ranking, difficulty %s without regions %s" % (count, difficulty, rejectRegions))
-				courses_info_json = await search_courses_point_ranking(count, difficulty_num, reject_regions_list, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want %d courses by point ranking, difficulty %s without regions %s" % (count, difficulty, rejectRegions))
+		courses_info_json = await search_courses_point_ranking(count, difficulty_num, reject_regions_list, store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				return ORJSONResponse(content=courses_info_json)
+		return ORJSONResponse(content=courses_info_json)
 
 @app.get("/newest_data_id")
 async def newest_data_id():
 	count = 100
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want %d latest courses" % count)
-				courses_info_json = await search_latest_courses(count, store)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want %d latest courses" % count)
+		courses_info_json = await search_latest_courses(count, store)
 
-				if invalid_level(courses_info_json):
-					return ORJSONResponse(status_code=400, content=courses_info_json)
+		if invalid_level(courses_info_json):
+			return ORJSONResponse(status_code=400, content=courses_info_json)
 
-				# Calculate max data_id from the JSON array
-				max_data_id = 0
-				for course_info in courses_info_json["courses"]:
-					if course_info["data_id"] > max_data_id:
-						max_data_id = course_info["data_id"]
+		# Calculate max data_id from the JSON array
+		max_data_id = 0
+		for course_info in courses_info_json["courses"]:
+			if course_info["data_id"] > max_data_id:
+				max_data_id = course_info["data_id"]
 
-				# Put the max data_id into a new JSON object
-				return ORJSONResponse(content={"data_id": max_data_id})
+		# Put the max data_id into a new JSON object
+		return ORJSONResponse(content={"data_id": max_data_id})
 
 @app.get("/user_info_pid/{pid}")
 async def read_user_info(pid: int, noCaching: bool = False):
-	await check_tokens()
-	async with lock:
-		async with backend.connect(s, HOST, PORT) as be:
-			async with be.login(str(user_id), auth_info=auth_info) as client:
-				store = datastore.DataStoreClientSMM2(client)
-				print("Want user info for pid %d" % pid)
+	async with backend_connection.session() as client:
+		store = datastore.DataStoreClientSMM2(client)
+		print("Want user info for pid %d" % pid)
 
-				param = datastore.GetUsersParam()
-				param.pids = [pid]
-				param.option = datastore.UserOption.ALL
+		param = datastore.GetUsersParam()
+		param.pids = [pid]
+		param.option = datastore.UserOption.ALL
 
-				users = (await store.get_users(param)).users
+		users = (await store.get_users(param)).users
 
-				if users[0].pid == 0:
-					return ORJSONResponse(status_code=400, content={"error": "PID %d is an invalid user" % pid})
+		if users[0].pid == 0:
+			return ORJSONResponse(status_code=400, content={"error": "PID %d is an invalid user" % pid})
 
-				user_info_json = {}
-				add_user_info_json(users[0], user_info_json)
-				
-				return ORJSONResponse(content=user_info_json)
+		user_info_json = {}
+		add_user_info_json(users[0], user_info_json)
+
+		return ORJSONResponse(content=user_info_json)
 
 loop_handler = AsyncLoopThread()
 loop_handler.start()
